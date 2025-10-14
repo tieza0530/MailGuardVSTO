@@ -6,6 +6,8 @@ using System.Text.RegularExpressions;
 using System.Windows.Forms;
 using Office = Microsoft.Office.Core;
 using Outlook = Microsoft.Office.Interop.Outlook;
+using Newtonsoft.Json;
+using System.IO;
 
 namespace MailGuardVSTO
 {
@@ -14,22 +16,19 @@ namespace MailGuardVSTO
         private Outlook.Explorer currentExplorer;
         private Office.CommandBarButton infoButton;
         private Office.CommandBarButton showLinksButton;
+        private Office.CommandBarButton contributeButton;
         private string lastCheckedEntryID = null;
         private bool showHiddenLinks = false;
         private readonly EmailChecker emailChecker = new EmailChecker();
 
-        // cache: entryID -> original HTML
         private readonly Dictionary<string, string> OriginalHtmlCache = new Dictionary<string, string>();
-
-        // debounce timer for selection changes (runs on UI thread)
         private System.Windows.Forms.Timer selectionTimer;
         private string pendingEntryID = null;
-
-        // COM lock for small critical sections
         private readonly object comLock = new object();
-
-        // flag while restoring to avoid re-entrancy
         private bool isRestoring = false;
+
+        private const string MailGuardOriginalHtmlProp = "MailGuardOriginalHtml";
+        private const string MailGuardModifiedFlagProp = "MailGuardModified";
 
         private void ThisAddIn_Startup(object sender, EventArgs e)
         {
@@ -40,18 +39,11 @@ namespace MailGuardVSTO
                     currentExplorer.SelectionChange += Explorer_SelectionChange;
 
                 selectionTimer = new System.Windows.Forms.Timer();
-                selectionTimer.Interval = 600; // ms
+                selectionTimer.Interval = 600;
                 selectionTimer.Tick += SelectionTimer_Tick;
 
-                // restore any persisted modifications from previous session
-                try
-                {
-                    RestoreAllModifiedEmails();
-                }
-                catch (Exception ex)
-                {
-                    Debug.WriteLine("Startup restore error: " + ex.ToString());
-                }
+                RestoreAllModifiedEmails();
+                AddToolbarButtons();
 
                 Debug.WriteLine("MailGuard started successfully.");
             }
@@ -61,12 +53,98 @@ namespace MailGuardVSTO
             }
         }
 
+        private void AddToolbarButtons()
+        {
+            try
+            {
+                Office.CommandBars commandBars = this.Application.ActiveExplorer().CommandBars;
+                Office.CommandBar bar;
+                try { bar = commandBars["MailGuardStatus"]; }
+                catch { bar = commandBars.Add("MailGuardStatus", Office.MsoBarPosition.msoBarTop, false, true); }
 
+                if (infoButton == null)
+                {   
+                    infoButton = (Office.CommandBarButton)bar.Controls.Add(
+                        Office.MsoControlType.msoControlButton,
+                        Type.Missing, Type.Missing, Type.Missing, true);
+                    infoButton.Style = Office.MsoButtonStyle.msoButtonIconAndCaption;
+                    infoButton.Tag = "MailGuardInfo";
+                }
+
+                if (showLinksButton == null)
+                {
+                    showLinksButton = (Office.CommandBarButton)bar.Controls.Add(
+                        Office.MsoControlType.msoControlButton,
+                        Type.Missing, Type.Missing, Type.Missing, true);
+                    showLinksButton.Style = Office.MsoButtonStyle.msoButtonCaption;
+                    showLinksButton.Caption = "👁️ Show Hidden Links";
+                    showLinksButton.Tag = "ShowLinksButton";
+                    showLinksButton.Click += ToggleHiddenLinks_Click;
+                }
+
+                if (contributeButton == null)
+                {
+                    contributeButton = (Office.CommandBarButton)bar.Controls.Add(
+                        Office.MsoControlType.msoControlButton,
+                        Type.Missing, Type.Missing, Type.Missing, true);
+                    contributeButton.Style = Office.MsoButtonStyle.msoButtonCaption;
+                    contributeButton.Caption = "✉️ Đóng góp Email/Domain";
+                    contributeButton.Tag = "ContributeButton";
+                    contributeButton.Click += ContributeButton_Click;
+                }
+
+                bar.Visible = true;
+            }
+            catch (Exception ex) { Debug.WriteLine("AddToolbarButtons error: " + ex.ToString()); }
+        }
+
+        private void ContributeButton_Click(Office.CommandBarButton Ctrl, ref bool CancelDefault)
+        {
+            try
+            {
+                string input = Microsoft.VisualBasic.Interaction.InputBox(
+                    "Nhập email, domain hoặc URL muốn đề xuất:",
+                    "Đóng góp cho MailGuard",
+                    "");
+
+                if (!string.IsNullOrWhiteSpace(input))
+                {
+                    string machineName = Environment.MachineName;
+                    string ipAddress = GetLocalIPAddress();
+
+                    EmailListManager.AddProposalSafe(new EmailListItem
+                    {
+                        type = DetectType(input),
+                        value = input,
+                        note = "Đề xuất từ user",
+                        machine = machineName,
+                        ip = ipAddress
+                    });
+
+                    MessageBox.Show(
+                        $"Cảm ơn! Đề xuất của bạn đã được lưu.\n\nMáy: {machineName}\nIP: {ipAddress}",
+                        "MailGuard"
+                    );
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Lỗi khi đóng góp: " + ex.Message, "MailGuard");
+            }
+        }
+
+
+        private string DetectType(string value)
+        {
+            if (value.Contains("@")) return "exact";
+            if (value.Contains(".")) return "domain";
+            return "url";
+        }
         private void Explorer_SelectionChange()
         {
             try
             {
-                if (isRestoring) return; // don't react while restoring
+                if (isRestoring) return;
 
                 Outlook.Selection selection = currentExplorer?.Selection;
                 if (selection != null && selection.Count > 0)
@@ -89,10 +167,7 @@ namespace MailGuardVSTO
                     }
                 }
             }
-            catch (Exception ex)
-            {
-                Debug.WriteLine("SelectionChange error: " + ex.ToString());
-            }
+            catch (Exception ex) { Debug.WriteLine("SelectionChange error: " + ex.ToString()); }
         }
 
         private void SelectionTimer_Tick(object sender, EventArgs e)
@@ -101,14 +176,10 @@ namespace MailGuardVSTO
             {
                 selectionTimer.Stop();
                 if (string.IsNullOrEmpty(pendingEntryID)) return;
-
                 ProcessEmailSync(pendingEntryID);
                 pendingEntryID = null;
             }
-            catch (Exception ex)
-            {
-                Debug.WriteLine("SelectionTimer_Tick error: " + ex.ToString());
-            }
+            catch (Exception ex) { Debug.WriteLine("SelectionTimer_Tick error: " + ex.ToString()); }
         }
 
         private void ProcessEmailSync(string entryID)
@@ -118,10 +189,7 @@ namespace MailGuardVSTO
             {
                 lock (comLock)
                 {
-                    try
-                    {
-                        mail = Application.Session.GetItemFromID(entryID) as Outlook.MailItem;
-                    }
+                    try { mail = Application.Session.GetItemFromID(entryID) as Outlook.MailItem; }
                     catch (COMException comEx)
                     {
                         Debug.WriteLine("COM error getting MailItem (sync): " + comEx.ToString());
@@ -136,18 +204,12 @@ namespace MailGuardVSTO
                     return;
                 }
 
-                // read sender safely BEFORE accessing attachments or HTML
                 string senderEmail = GetSenderEmailAddressSafe(mail);
 
-                // check sender
                 EmailCheckResult checkResult;
-                try
+                try { checkResult = emailChecker.CheckEmail(senderEmail); }
+                catch
                 {
-                    checkResult = emailChecker.CheckEmail(senderEmail);
-                }
-                catch (Exception ex)
-                {
-                    Debug.WriteLine("emailChecker.CheckEmail error: " + ex.ToString());
                     checkResult = new EmailCheckResult
                     {
                         Status = "LỖI",
@@ -157,44 +219,22 @@ namespace MailGuardVSTO
                     };
                 }
 
-                // show status
                 ShowEmailStatus($"{checkResult.Title}: {checkResult.Message} ({senderEmail})", checkResult.ColorCode);
 
-                // If feature is on, apply to this mail (but only once per mail)
                 if (showHiddenLinks)
                 {
-                    try
+                    string id = null;
+                    try { id = mail.EntryID; } catch { id = null; }
+                    if (!string.IsNullOrEmpty(id) && !OriginalHtmlCache.ContainsKey(id))
                     {
-                        // Only modify if we haven't modified this mail yet
-                        string id = null;
-                        try { id = mail.EntryID; } catch { id = null; }
-
-                        if (!string.IsNullOrEmpty(id) && !OriginalHtmlCache.ContainsKey(id))
-                        {
-                            ShowHiddenLinks(mail); // will save original html and modify
-                        }
-                        else
-                        {
-                            Debug.WriteLine("Mail already modified or no entryID — skipping modify.");
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        Debug.WriteLine("ShowHiddenLinks error (sync): " + ex.ToString());
+                        ShowHiddenLinks(mail);
                     }
                 }
             }
-            catch (Exception ex)
-            {
-                Debug.WriteLine("ProcessEmailSync general error: " + ex.ToString());
-            }
+            catch (Exception ex) { Debug.WriteLine("ProcessEmailSync error: " + ex.ToString()); }
             finally
             {
-                if (mail != null)
-                {
-                    try { Marshal.ReleaseComObject(mail); } catch { }
-                    mail = null;
-                }
+                if (mail != null) { try { Marshal.ReleaseComObject(mail); } catch { } mail = null; }
                 GC.Collect();
                 GC.WaitForPendingFinalizers();
             }
@@ -203,7 +243,6 @@ namespace MailGuardVSTO
         private string GetSenderEmailAddressSafe(Outlook.MailItem mail)
         {
             if (mail == null) return "(Không xác định)";
-
             try
             {
                 Outlook.AddressEntry sender = null;
@@ -211,74 +250,22 @@ namespace MailGuardVSTO
 
                 if (sender != null)
                 {
-                    try
+                    var userType = sender.AddressEntryUserType;
+                    if (userType == Outlook.OlAddressEntryUserType.olExchangeUserAddressEntry
+                        || userType == Outlook.OlAddressEntryUserType.olExchangeRemoteUserAddressEntry)
                     {
-                        var userType = sender.AddressEntryUserType;
-                        if (userType == Outlook.OlAddressEntryUserType.olExchangeUserAddressEntry
-                            || userType == Outlook.OlAddressEntryUserType.olExchangeRemoteUserAddressEntry)
-                        {
-                            try
-                            {
-                                var exch = sender.GetExchangeUser();
-                                if (exch != null && !string.IsNullOrEmpty(exch.PrimarySmtpAddress))
-                                    return exch.PrimarySmtpAddress;
-                            }
-                            catch { /* ignore */ }
-                        }
-
-                        try
-                        {
-                            if (!string.IsNullOrEmpty(sender.Address))
-                                return sender.Address;
-                        }
-                        catch { /* ignore */ }
+                        try { var exch = sender.GetExchangeUser(); if (exch != null && !string.IsNullOrEmpty(exch.PrimarySmtpAddress)) return exch.PrimarySmtpAddress; } catch { }
                     }
-                    catch { /* ignore */ }
+                    try { if (!string.IsNullOrEmpty(sender.Address)) return sender.Address; } catch { }
                 }
 
-                try
-                {
-                    if (!string.IsNullOrEmpty(mail.SenderEmailAddress))
-                        return mail.SenderEmailAddress;
-                }
-                catch { /* ignore */ }
-
-                try
-                {
-                    if (mail.SendUsingAccount != null && !string.IsNullOrEmpty(mail.SendUsingAccount.SmtpAddress))
-                        return mail.SendUsingAccount.SmtpAddress;
-                }
-                catch { /* ignore */ }
-
-                try
-                {
-                    var current = mail.Session?.CurrentUser;
-                    if (current != null && !string.IsNullOrEmpty(current.Address))
-                        return current.Address;
-                }
-                catch { /* ignore */ }
+                if (!string.IsNullOrEmpty(mail.SenderEmailAddress)) return mail.SenderEmailAddress;
+                if (mail.SendUsingAccount != null && !string.IsNullOrEmpty(mail.SendUsingAccount.SmtpAddress)) return mail.SendUsingAccount.SmtpAddress;
+                var current = mail.Session?.CurrentUser;
+                if (current != null && !string.IsNullOrEmpty(current.Address)) return current.Address;
             }
-            catch (Exception ex)
-            {
-                Debug.WriteLine("GetSenderEmailAddressSafe error: " + ex.ToString());
-            }
-
+            catch (Exception ex) { Debug.WriteLine("GetSenderEmailAddressSafe error: " + ex.ToString()); }
             return "(Không xác định)";
-        }
-
-        private void CheckEmailSafety(Outlook.MailItem mail)
-        {
-            try
-            {
-                string senderEmail = GetSenderEmailAddressSafe(mail);
-                var result = emailChecker.CheckEmail(senderEmail);
-                ShowEmailStatus($" {result.Title}: {result.Message} ({senderEmail})", result.ColorCode);
-            }
-            catch (Exception ex)
-            {
-                Debug.WriteLine("CheckEmailSafety error: " + ex.Message);
-                ShowEmailStatus("❌ Lỗi kiểm tra người gửi.", "#E53935");
-            }
         }
 
         private void ShowEmailStatus(string message, string colorCode)
@@ -287,149 +274,91 @@ namespace MailGuardVSTO
             {
                 Office.CommandBars commandBars = this.Application.ActiveExplorer().CommandBars;
                 Office.CommandBar bar;
-                try
-                {
-                    bar = commandBars["MailGuardStatus"];
-                }
-                catch
-                {
-                    bar = commandBars.Add("MailGuardStatus", Office.MsoBarPosition.msoBarTop, System.Type.Missing, true);
-                    bar.Visible = true;
-                }
-
-                if (infoButton == null)
-                {
-                    infoButton = (Office.CommandBarButton)bar.Controls.Add(
-                        Office.MsoControlType.msoControlButton,
-                        System.Type.Missing, System.Type.Missing, System.Type.Missing, true);
-                    infoButton.Style = Office.MsoButtonStyle.msoButtonIconAndCaption;
-                    infoButton.Tag = "MailGuardInfo";
-                }
-
-                if (showLinksButton == null)
-                {
-                    showLinksButton = (Office.CommandBarButton)bar.Controls.Add(
-                        Office.MsoControlType.msoControlButton,
-                        System.Type.Missing, System.Type.Missing, System.Type.Missing, true);
-                    showLinksButton.Style = Office.MsoButtonStyle.msoButtonCaption;
-                    showLinksButton.Caption = "👁️ Show Hidden Links";
-                    showLinksButton.Tag = "ShowLinksButton";
-                    showLinksButton.Click += new Office._CommandBarButtonEvents_ClickEventHandler(ToggleHiddenLinks_Click);
-                }
+                try { bar = commandBars["MailGuardStatus"]; }
+                catch { bar = commandBars.Add("MailGuardStatus", Office.MsoBarPosition.msoBarTop, Type.Missing, true); }
 
                 infoButton.Caption = message.Replace("\n", " | ");
                 switch (colorCode)
                 {
-                    case "#43A047": infoButton.FaceId = 80; break; // ✅ OK
-                    case "#E53935": infoButton.FaceId = 1089; break; // ⚠️
-                    case "#FBC02D": infoButton.FaceId = 487; break; // ❓
-                    case "#9E9E9E": infoButton.FaceId = 59; break;  // ⏳
+                    case "#43A047": infoButton.FaceId = 80; break;
+                    case "#E53935": infoButton.FaceId = 1089; break;
+                    case "#FBC02D": infoButton.FaceId = 487; break;
+                    case "#9E9E9E": infoButton.FaceId = 59; break;
                     default: infoButton.FaceId = 59; break;
                 }
+
                 bar.Visible = true;
             }
-            catch (Exception ex)
-            {
-                Debug.WriteLine("ShowEmailStatus error: " + ex.Message);
-            }
+            catch (Exception ex) { Debug.WriteLine("ShowEmailStatus error: " + ex.Message); }
         }
 
         private void ToggleHiddenLinks_Click(Office.CommandBarButton Ctrl, ref bool CancelDefault)
         {
             try
             {
-                // flip
                 showHiddenLinks = !showHiddenLinks;
                 showLinksButton.Caption = showHiddenLinks ? "🙈 Hide Hidden Links" : "👁️ Show Hidden Links";
 
-                if (!showHiddenLinks)
-                {
-                    // restore ALL modified mails
-                    RestoreAllModifiedEmails();
-                }
+                if (!showHiddenLinks) RestoreAllModifiedEmails();
                 else
                 {
-                    // apply to currently selected mail (ProcessEmailSync will also apply on selection change)
                     Outlook.Selection sel = currentExplorer?.Selection;
                     if (sel != null && sel.Count > 0 && sel[1] is Outlook.MailItem mail)
                     {
-                        // only modify if not already modified
                         string id = null;
                         try { id = mail.EntryID; } catch { id = null; }
-                        if (!string.IsNullOrEmpty(id) && !OriginalHtmlCache.ContainsKey(id))
-                        {
-                            ShowHiddenLinks(mail);
-                        }
+                        if (!string.IsNullOrEmpty(id) && !OriginalHtmlCache.ContainsKey(id)) ShowHiddenLinks(mail);
                     }
                 }
             }
-            catch (Exception ex)
-            {
-                Debug.WriteLine("ToggleHiddenLinks error: " + ex.ToString());
-            }
+            catch (Exception ex) { Debug.WriteLine("ToggleHiddenLinks error: " + ex.ToString()); }
         }
-        // --- Thêm helper mới ở trong class ThisAddIn ---
 
-        private const string MailGuardOriginalHtmlProp = "MailGuardOriginalHtml";
-        private const string MailGuardModifiedFlagProp = "MailGuardModified";
+        private void ShowHiddenLinks(Outlook.MailItem mail)
+        {
+            if (mail == null) return;
+
+            string entryId = null;
+            try { entryId = mail.EntryID; } catch { entryId = null; }
+            if (string.IsNullOrEmpty(entryId)) return;
+
+            if (OriginalHtmlCache.ContainsKey(entryId) || ItemIsMarkedModified(mail)) return;
+
+            string originalHtml = "";
+            try { originalHtml = mail.HTMLBody; } catch { originalHtml = ""; }
+            OriginalHtmlCache[entryId] = originalHtml;
+            SaveOriginalHtmlToItem(mail, originalHtml);
+
+            string modified = Regex.Replace(originalHtml, "<a\\s+[^>]*href\\s*=\\s*['\"]([^'\"]+)['\"][^>]*>(.*?)</a>",
+                "<a href=\"$1\">$2</a> <span style='color:gray;font-size:smaller'>(🔗 $1)</span>", RegexOptions.IgnoreCase);
+            modified = Regex.Replace(modified, "<img\\s+[^>]*src\\s*=\\s*['\"]([^'\"]+)['\"][^>]*>",
+                "<img src=\"$1\" style='border:1px solid #ccc'> <span style='color:gray;font-size:smaller'>(🖼️ $1)</span>", RegexOptions.IgnoreCase);
+
+            try { mail.HTMLBody = modified; mail.Save(); } catch { }
+        }
 
         private void SaveOriginalHtmlToItem(Outlook.MailItem mail, string originalHtml)
         {
             try
             {
                 if (mail == null) return;
-                // Add or update text property
-                Outlook.UserProperty up = mail.UserProperties.Find(MailGuardOriginalHtmlProp);
-                if (up == null)
-                {
-                    up = mail.UserProperties.Add(MailGuardOriginalHtmlProp, Outlook.OlUserPropertyType.olText, true);
-                }
+                var up = mail.UserProperties.Find(MailGuardOriginalHtmlProp) ?? mail.UserProperties.Add(MailGuardOriginalHtmlProp, Outlook.OlUserPropertyType.olText, true);
                 up.Value = originalHtml ?? "";
-                // Flag that we modified it
-                Outlook.UserProperty flag = mail.UserProperties.Find(MailGuardModifiedFlagProp);
-                if (flag == null)
-                {
-                    flag = mail.UserProperties.Add(MailGuardModifiedFlagProp, Outlook.OlUserPropertyType.olYesNo, false);
-                }
-                flag.Value = true;
-                try { mail.Save(); } catch (Exception ex) { Debug.WriteLine("Warning: Save() after storing original property may fail: " + ex); }
-            }
-            catch (Exception ex)
-            {
-                Debug.WriteLine("SaveOriginalHtmlToItem error: " + ex.ToString());
-            }
-        }
 
-        private bool TryGetOriginalHtmlFromItem(Outlook.MailItem mail, out string originalHtml)
-        {
-            originalHtml = null;
-            try
-            {
-                if (mail == null) return false;
-                var up = mail.UserProperties.Find(MailGuardOriginalHtmlProp);
-                if (up != null)
-                {
-                    originalHtml = up.Value as string ?? "";
-                    return true;
-                }
+                var flag = mail.UserProperties.Find(MailGuardModifiedFlagProp) ?? mail.UserProperties.Add(MailGuardModifiedFlagProp, Outlook.OlUserPropertyType.olYesNo, false);
+                flag.Value = true;
+
+                try { mail.Save(); } catch { }
             }
-            catch (Exception ex)
-            {
-                Debug.WriteLine("TryGetOriginalHtmlFromItem error: " + ex.ToString());
-            }
-            return false;
+            catch { }
         }
 
         private bool ItemIsMarkedModified(Outlook.MailItem mail)
         {
             try
             {
-                if (mail == null) return false;
                 var flag = mail.UserProperties.Find(MailGuardModifiedFlagProp);
-                if (flag != null)
-                {
-                    try { return Convert.ToBoolean(flag.Value); } catch { return false; }
-                }
+                if (flag != null) return Convert.ToBoolean(flag.Value);
             }
             catch { }
             return false;
@@ -439,269 +368,118 @@ namespace MailGuardVSTO
         {
             try
             {
-                if (mail == null) return;
-                var up = mail.UserProperties.Find(MailGuardOriginalHtmlProp);
-                if (up != null) up.Delete();
-                var flag = mail.UserProperties.Find(MailGuardModifiedFlagProp);
-                if (flag != null) flag.Delete();
-                try { mail.Save(); } catch (Exception ex) { Debug.WriteLine("Warning: Save() after removing original property may fail: " + ex); }
+                var up = mail.UserProperties.Find(MailGuardOriginalHtmlProp); if (up != null) up.Delete();
+                var flag = mail.UserProperties.Find(MailGuardModifiedFlagProp); if (flag != null) flag.Delete();
+                try { mail.Save(); } catch { }
             }
-            catch (Exception ex)
-            {
-                Debug.WriteLine("RemoveOriginalPropertiesFromItem error: " + ex.ToString());
-            }
+            catch { }
         }
 
-        // --- Sửa ShowHiddenLinks để dùng property bền vững ---
-        private void ShowHiddenLinks(Outlook.MailItem mail)
+        private bool TryGetOriginalHtmlFromItem(Outlook.MailItem mail, out string originalHtml)
         {
-            if (mail == null) return;
-
-            string entryId = null;
-            try { entryId = mail.EntryID; } catch { entryId = null; }
-
-            if (string.IsNullOrEmpty(entryId))
-            {
-                Debug.WriteLine("No EntryID — cannot cache/modify safely. Skipping.");
-                return;
-            }
-
-            // If it's already modified (either in-memory cache or item property), skip
-            if (OriginalHtmlCache.ContainsKey(entryId) || ItemIsMarkedModified(mail))
-            {
-                Debug.WriteLine("Already modified (cached or flagged) — skipping modification for: " + entryId);
-                return;
-            }
-
-            string originalHtml = null;
-            try
-            {
-                try { originalHtml = mail.HTMLBody; } catch (COMException comReadEx) { Debug.WriteLine("COM reading HTMLBody (cache) failed: " + comReadEx.ToString()); originalHtml = null; }
-
-                if (originalHtml == null) originalHtml = "";
-
-                // cache in-memory
-                OriginalHtmlCache[entryId] = originalHtml;
-
-                // persist original to item so we can restore after restart
-                SaveOriginalHtmlToItem(mail, originalHtml);
-
-                // Build modified HTML (same logic)
-                string modified = originalHtml;
-
-                modified = Regex.Replace(modified, "<a\\s+[^>]*href\\s*=\\s*['\"]([^'\"]+)['\"][^>]*>(.*?)</a>",
-                    "<a href=\"$1\">$2</a> <span style='color:gray;font-size:smaller'>(🔗 $1)</span>",
-                    RegexOptions.IgnoreCase);
-
-                modified = Regex.Replace(modified, "<img\\s+[^>]*src\\s*=\\s*['\"]([^'\"]+)['\"][^>]*>",
-                    "<img src=\"$1\" style='border:1px solid #ccc'> <span style='color:gray;font-size:smaller'>(🖼️ $1)</span>",
-                    RegexOptions.IgnoreCase);
-
-                try
-                {
-                    mail.HTMLBody = modified;
-                    try { mail.Save(); } catch (Exception saveEx) { Debug.WriteLine("Warning: Save() after modify may fail: " + saveEx); }
-                    Debug.WriteLine("Modified mail HTMLBody, cached original and persisted property for: " + entryId);
-                }
-                catch (COMException comWriteEx)
-                {
-                    Debug.WriteLine("COM write HTMLBody failed: " + comWriteEx.ToString());
-                    try { OriginalHtmlCache.Remove(entryId); } catch { }
-                    try { RemoveOriginalPropertiesFromItem(mail); } catch { }
-                }
-            }
-            catch (Exception ex)
-            {
-                Debug.WriteLine("ShowHiddenLinks error: " + ex.ToString());
-                try { if (!string.IsNullOrEmpty(entryId)) OriginalHtmlCache.Remove(entryId); } catch { }
-            }
+            originalHtml = null;
+            try { var up = mail.UserProperties.Find(MailGuardOriginalHtmlProp); if (up != null) { originalHtml = up.Value as string ?? ""; return true; } }
+            catch { }
+            return false;
         }
 
-        // --- Sửa RestoreAllModifiedEmails để dùng property nếu cache trống --- 
         private void RestoreAllModifiedEmails()
         {
-            // If nothing in-memory AND no Property scan requested, continue to attempt scanning folders.
             isRestoring = true;
-
             var restored = new List<string>();
-
-            // First restore items we have cached in-memory
             var keys = new List<string>(OriginalHtmlCache.Keys);
+
             foreach (var id in keys)
             {
                 Outlook.MailItem mail = null;
                 try
                 {
-                    lock (comLock)
-                    {
-                        try
-                        {
-                            mail = Application.Session.GetItemFromID(id) as Outlook.MailItem;
-                        }
-                        catch (COMException comEx)
-                        {
-                            Debug.WriteLine("COM error getting MailItem for restore: " + comEx.ToString());
-                            mail = null;
-                        }
-                    }
-
-                    if (mail == null)
-                    {
-                        Debug.WriteLine("Cannot find mail to restore (cache): " + id);
-                        restored.Add(id);
-                        continue;
-                    }
-
-                    try
-                    {
-                        string orig = OriginalHtmlCache.ContainsKey(id) ? OriginalHtmlCache[id] : null;
-                        if (orig != null)
-                        {
-                            mail.HTMLBody = orig;
-                            try { mail.Save(); } catch (Exception saveEx) { Debug.WriteLine("Warning: Save() while restoring may fail: " + saveEx); }
-                        }
-                        // remove persisted properties as well
-                        RemoveOriginalPropertiesFromItem(mail);
-                        restored.Add(id);
-                        Debug.WriteLine("Restored mail from cache: " + id);
-                    }
-                    catch (COMException comEx)
-                    {
-                        Debug.WriteLine("COM error while restoring HTMLBody for " + id + ": " + comEx.ToString());
-                    }
-                    catch (Exception ex)
-                    {
-                        Debug.WriteLine("Error while restoring HTMLBody for " + id + ": " + ex.ToString());
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Debug.WriteLine("RestoreAllModifiedEmails loop error for " + id + ": " + ex.ToString());
-                }
-                finally
-                {
+                    lock (comLock) { mail = Application.Session.GetItemFromID(id) as Outlook.MailItem; }
                     if (mail != null)
                     {
-                        try { Marshal.ReleaseComObject(mail); } catch { }
-                        mail = null;
+                        if (OriginalHtmlCache.TryGetValue(id, out var orig)) { mail.HTMLBody = orig; mail.Save(); }
+                        RemoveOriginalPropertiesFromItem(mail);
+                        restored.Add(id);
                     }
                 }
+                catch { }
+                finally { if (mail != null) { try { Marshal.ReleaseComObject(mail); } catch { } mail = null; } }
             }
 
-            // remove those restored ids from cache
-            foreach (var id in restored)
-            {
-                try { OriginalHtmlCache.Remove(id); } catch { }
-            }
+            foreach (var id in restored) OriginalHtmlCache.Remove(id);
             restored.Clear();
 
-            // --- Next: scan common folders for items that are flagged (this covers after restart) ---
+            // scan folders (Inbox, Sent, Drafts)
             try
             {
-                // Helper to scan a folder (non-recursive for performance). You can expand recursion if you prefer.
-                Action<Outlook.MAPIFolder> scanFolder = (folder) =>
-                {
-                    if (folder == null) return;
-                    Outlook.Items items = null;
-                    try
-                    {
-                        items = folder.Items;
-                        // We cannot restrict by userproperty easily; iterate items but keep it reasonable
-                        int count = items.Count;
-                        for (int i = 1; i <= count; i++)
-                        {
-                            Outlook.MailItem m = null;
-                            try
-                            {
-                                object o = items[i];
-                                if (o is Outlook.MailItem mi)
-                                {
-                                    m = mi;
-                                    if (ItemIsMarkedModified(m))
-                                    {
-                                        string orig;
-                                        if (TryGetOriginalHtmlFromItem(m, out orig))
-                                        {
-                                            try
-                                            {
-                                                m.HTMLBody = orig ?? "";
-                                                try { m.Save(); } catch (Exception saveEx) { Debug.WriteLine("Warning: Save() while restoring flagged item may fail: " + saveEx); }
-                                                RemoveOriginalPropertiesFromItem(m);
-                                                Debug.WriteLine("Restored flagged mail in folder " + folder.Name + " (EntryID: " + (m.EntryID ?? "(no id)") + ")");
-                                            }
-                                            catch (Exception ex)
-                                            {
-                                                Debug.WriteLine("Error restoring flagged item: " + ex.ToString());
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            catch (Exception innerEx)
-                            {
-                                Debug.WriteLine("Error iterating items in folder " + folder.Name + ": " + innerEx.ToString());
-                            }
-                            finally
-                            {
-                                if (m != null) { try { Marshal.ReleaseComObject(m); } catch { } m = null; }
-                            }
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        Debug.WriteLine("ScanFolder error for " + (folder?.Name ?? "(null)") + ": " + ex.ToString());
-                    }
-                    finally
-                    {
-                        if (items != null) { try { Marshal.ReleaseComObject(items); } catch { } items = null; }
-                    }
-                };
-
-                // Scan Inbox, Sent Items, Drafts (safe subset). Expand as needed.
                 var session = Application.Session;
                 var inbox = session.GetDefaultFolder(Outlook.OlDefaultFolders.olFolderInbox) as Outlook.MAPIFolder;
                 var sent = session.GetDefaultFolder(Outlook.OlDefaultFolders.olFolderSentMail) as Outlook.MAPIFolder;
                 var drafts = session.GetDefaultFolder(Outlook.OlDefaultFolders.olFolderDrafts) as Outlook.MAPIFolder;
+                Action<Outlook.MAPIFolder> scanFolder = folder =>
+                {
+                    if (folder == null) return;
+                    Outlook.Items items = folder.Items;
+                    int count = items.Count;
+                    for (int i = 1; i <= count; i++)
+                    {
+                        Outlook.MailItem m = null;
+                        try
+                        {
+                            if (items[i] is Outlook.MailItem mi) m = mi;
+                            if (m != null && ItemIsMarkedModified(m))
+                            {
+                                if (TryGetOriginalHtmlFromItem(m, out var orig))
+                                {
+                                    m.HTMLBody = orig ?? "";
+                                    RemoveOriginalPropertiesFromItem(m);
+                                }
+                            }
+                        }
+                        catch { }
+                        finally { if (m != null) { try { Marshal.ReleaseComObject(m); } catch { } m = null; } }
+                    }
+                };
 
                 scanFolder(inbox);
                 scanFolder(sent);
                 scanFolder(drafts);
             }
-            catch (Exception ex)
-            {
-                Debug.WriteLine("RestoreAllModifiedEmails scanning error: " + ex.ToString());
-            }
+            catch { }
 
             isRestoring = false;
             GC.Collect();
             GC.WaitForPendingFinalizers();
+        }
+        private string GetLocalIPAddress()
+        {
+            try
+            {
+                var host = System.Net.Dns.GetHostEntry(System.Net.Dns.GetHostName());
+                foreach (var ip in host.AddressList)
+                {
+                    if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+                    {
+                        return ip.ToString();
+                    }
+                }
+                return "N/A";
+            }
+            catch
+            {
+                return "N/A";
+            }
         }
 
         private void ThisAddIn_Shutdown(object sender, EventArgs e)
         {
             try
             {
-                if (selectionTimer != null)
-                {
-                    selectionTimer.Stop();
-                    selectionTimer.Tick -= SelectionTimer_Tick;
-                    selectionTimer.Dispose();
-                    selectionTimer = null;
-                }
-
-                // restore any modified mails on shutdown to be safe
+                if (selectionTimer != null) { selectionTimer.Stop(); selectionTimer.Tick -= SelectionTimer_Tick; selectionTimer.Dispose(); selectionTimer = null; }
                 try { RestoreAllModifiedEmails(); } catch { }
-
-                if (currentExplorer != null)
-                {
-                    currentExplorer.SelectionChange -= Explorer_SelectionChange;
-                    currentExplorer = null;
-                }
+                if (currentExplorer != null) { currentExplorer.SelectionChange -= Explorer_SelectionChange; currentExplorer = null; }
             }
-            catch (Exception ex)
-            {
-                Debug.WriteLine("Shutdown error: " + ex.Message);
-            }
+            catch { }
         }
 
         #region VSTO generated code
@@ -711,5 +489,66 @@ namespace MailGuardVSTO
             this.Shutdown += ThisAddIn_Shutdown;
         }
         #endregion
+    }
+
+    public static class EmailListManager
+    {
+        //public static readonly string ProposalFile = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "proposals.json");
+        public static readonly string ProposalFile = @"\\192.168.0.101\EmailListStorage\proposals.json";
+
+        // Đọc toàn bộ danh sách hiện tại
+        public static List<EmailListItem> LoadProposals()
+        {
+            if (!File.Exists(ProposalFile)) return new List<EmailListItem>();
+            try
+            {
+                string json = File.ReadAllText(ProposalFile);
+                return JsonConvert.DeserializeObject<List<EmailListItem>>(json) ?? new List<EmailListItem>();
+            }
+            catch
+            {
+                return new List<EmailListItem>();
+            }
+        }
+
+        // 🔐 Hàm ghi an toàn (đọc lại, hợp nhất, ghi qua file tạm)
+        public static void AddProposalSafe(EmailListItem newItem)
+        {
+            lock (typeof(EmailListManager)) // thread-safe trong cùng máy
+            {
+                List<EmailListItem> currentList;
+
+                // B1: đọc lại file mới nhất
+                if (File.Exists(ProposalFile))
+                {
+                    try
+                    {
+                        string latestJson = File.ReadAllText(ProposalFile);
+                        currentList = JsonConvert.DeserializeObject<List<EmailListItem>>(latestJson)
+                                      ?? new List<EmailListItem>();
+                    }
+                    catch
+                    {
+                        currentList = new List<EmailListItem>();
+                    }
+                }
+                else
+                {
+                    currentList = new List<EmailListItem>();
+                }
+
+                // B2: thêm item mới
+                currentList.Add(newItem);
+
+                // B3: ghi ra file tạm
+                string tempFile = ProposalFile + ".tmp";
+                string json = JsonConvert.SerializeObject(currentList, Formatting.Indented);
+                File.WriteAllText(tempFile, json);
+
+                // B4: thay thế file gốc
+                File.Copy(tempFile, ProposalFile, true);
+                File.Delete(tempFile);
+            }
+        }
     }
 }

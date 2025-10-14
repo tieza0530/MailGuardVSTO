@@ -10,7 +10,7 @@ namespace MailGuardVSTO
         public string Title { get; set; }
         public string Message { get; set; }
         public string ClassName { get; set; }
-        public string ColorCode { get; set; }  // 🎨 thêm mã màu dùng cho thanh cảnh báo
+        public string ColorCode { get; set; } 
     }
 
     public class EmailListItem
@@ -18,6 +18,8 @@ namespace MailGuardVSTO
         public string type { get; set; }
         public string value { get; set; }
         public string note { get; set; }
+        public string machine { get; set; }   
+        public string ip { get; set; }
     }
 
     public class EmailLists
@@ -37,22 +39,20 @@ namespace MailGuardVSTO
 
         private void LoadEmailLists()
         {
-            emailLists = new EmailLists
+            try
             {
-                blacklist = new List<EmailListItem>
+                emailLists = EmailListStorage.LoadLists();
+            }
+            catch
+            {
+                emailLists = new EmailLists
                 {
-                    new EmailListItem { type = "exact", value = "1234@gmai.com", note = "Email nguy hiểm" },
-                    new EmailListItem { type = "domain", value = "noreply.vn@vinfastauto.com", note = "Lừa đảo" },
-                    new EmailListItem { type = "exact" , value = "popcase.service@gmail.com", note = "12"},
-                     new EmailListItem { type = "domain" , value = "accounts.google.com", note = "12"}
-                },
-                whitelist = new List<EmailListItem>
-                {
-                    new EmailListItem { type = "exact", value = "sadssd@gmail.com", note = "Admin công ty" },
-                    new EmailListItem { type = "domain", value = "fpt.edu.vn", note = "Domain công ty" },
-                }
-            };
+                    whitelist = new List<EmailListItem>(),
+                    blacklist = new List<EmailListItem>()
+                };
+            }
         }
+
 
         public EmailCheckResult CheckEmail(string email)
         {
@@ -106,18 +106,12 @@ namespace MailGuardVSTO
 
         private bool IsInList(string email, List<EmailListItem> list)
         {
-            if (list == null || list.Count == 0)
-                return false;
-
+            if (list == null || list.Count == 0) return false;
+            string domain = email.Split('@').LastOrDefault()?.ToLower() ?? "";
             return list.Any(item =>
             {
-                if (item.type == "exact")
-                    return email.Equals(item.value.ToLower());
-                else if (item.type == "domain")
-                {
-                    string domain = item.value.ToLower();
-                    return email.EndsWith(domain) || email.Contains("@" + domain);
-                }
+                if (item.type == "exact") return email.Equals(item.value.ToLower());
+                if (item.type == "domain") return domain.Equals(item.value.ToLower());
                 return false;
             });
         }

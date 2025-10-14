@@ -37,10 +37,16 @@ C:\Users\tienn\OneDrive\Desktop\MailGuard\MailGuardVSTO\MailGuardVSTO\bin\Debug\
 C:\Users\tienn\OneDrive\Desktop\MailGuard\MailGuardVSTO\MailGuardVSTO\bin\Debug\Newtonsoft.Json.dll
 C:\Users\tienn\OneDrive\Desktop\MailGuard\MailGuardVSTO\MailGuardVSTO\bin\Debug\Newtonsoft.Json.xml
 C:\Users\tienn\OneDrive\Desktop\MailGuard\MailGuardVSTO\MailGuardVSTO\obj\Debug\MailGuardVSTO.csproj.AssemblyReference.cache
+C:\Users\tienn\OneDrive\Desktop\MailGuard\MailGuardVSTO\MailGuardVSTO\obj\Debug\MailGuardVSTO.csproj.ResolveComReference.cache
 C:\Users\tienn\OneDrive\Desktop\MailGuard\MailGuardVSTO\MailGuardVSTO\obj\Debug\MailGuardVSTO.Properties.Resources.resources
 C:\Users\tienn\OneDrive\Desktop\MailGuard\MailGuardVSTO\MailGuardVSTO\obj\Debug\MailGuardVSTO.csproj.GenerateResource.cache
 C:\Users\tienn\OneDrive\Desktop\MailGuard\MailGuardVSTO\MailGuardVSTO\obj\Debug\MailGuardVSTO.csproj.CoreCompileInputs.cache
 C:\Users\tienn\OneDrive\Desktop\MailGuard\MailGuardVSTO\MailGuardVSTO\obj\Debug\MailGuar.264A4680.Up2Date
 C:\Users\tienn\OneDrive\Desktop\MailGuard\MailGuardVSTO\MailGuardVSTO\obj\Debug\MailGuardVSTO.dll
 C:\Users\tienn\OneDrive\Desktop\MailGuard\MailGuardVSTO\MailGuardVSTO\obj\Debug\MailGuardVSTO.pdb
-C:\Users\tienn\OneDrive\Desktop\MailGuard\MailGuardVSTO\MailGuardVSTO\obj\Debug\MailGuardVSTO.csproj.ResolveComReference.cache
+C:\Users\tienn\OneDrive\Desktop\MailGuard\MailGuardVSTO\MailGuardVSTO\bin\Debug\System.Text.Json.dll
+C:\Users\tienn\OneDrive\Desktop\MailGuard\MailGuardVSTO\MailGuardVSTO\bin\Debug\System.IO.Pipelines.dll
+C:\Users\tienn\OneDrive\Desktop\MailGuard\MailGuardVSTO\MailGuardVSTO\bin\Debug\System.ValueTuple.dll
+C:\Users\tienn\OneDrive\Desktop\MailGuard\MailGuardVSTO\MailGuardVSTO\bin\Debug\System.Text.Encodings.Web.dll
+C:\Users\tienn\OneDrive\Desktop\MailGuard\MailGuardVSTO\MailGuardVSTO\bin\Debug\Microsoft.Bcl.AsyncInterfaces.dll
+C:\Users\tienn\OneDrive\Desktop\MailGuard\MailGuardVSTO\MailGuardVSTO\obj\Debug\ProposalManagerForm.resources
